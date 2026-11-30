@@ -15,10 +15,29 @@ Every question can be preset in a config file as `KEY=value` (see `CONFIG_VARS` 
 need `USER_PASSWORD`, `ROOT_PASSWORD` (or `ROOT_SAME_PASSWORD=yes`), `LUKS_PASSWORD` if
 encrypting, and `CONFIRM=yes`.
 
-Highlights: UEFI + BIOS, erase or dual-boot (free space) mode, btrfs/ext4/xfs/f2fs, LUKS2,
-snapper, zram/swapfile, GRUB or systemd-boot, kernel choice, desktops (KDE, GNOME, Xfce,
-Cinnamon, MATE, LXQt, Hyprland, Sway), GPU auto-detect, SSH server with optional root login,
-key import from GitHub, firewalld, fail2ban, AUR helper, portable USB installs.
+## Disk layout (automatic)
+
+Works on both **UEFI** and **legacy BIOS** machines, and always uses **GRUB**.
+
+| Firmware | Partition table | Partitions |
+|---|---|---|
+| UEFI | GPT | 1 GiB EFI (FAT32) at `/boot/efi`, 4 GiB swap, rest = root |
+| Legacy BIOS | MBR (GPT if the disk is over 2 TiB) | 1 GiB `/boot` (ext4), 4 GiB swap, rest = root (+ 1 MiB BIOS boot partition on GPT) |
+
+You are asked whether the root partition should be **ext4** or **btrfs** (btrfs gets
+`@`, `@home`, `@log`, `@pkg` subvolumes, zstd compression and optional snapper snapshots).
+Choose **erase** to use the whole disk, or **free** to keep existing partitions (dual-boot)
+and install into the largest unallocated space. `EFI_SIZE` and `SWAP_SIZE` (GiB) can be
+changed in a config file.
+
+With encryption (LUKS2): on UEFI the passphrase is asked once by GRUB (a key file in the
+encrypted initramfs unlocks root); on BIOS `/boot` stays unencrypted and the passphrase is
+asked at boot. Swap is then re-encrypted with a random key every boot (no hibernation);
+without encryption, swap is set up for hibernation.
+
+Other features: kernel choice, desktops (KDE, GNOME, Xfce, Cinnamon, MATE, LXQt, Hyprland,
+Sway), GPU auto-detect, SSH server with optional root login, key import from GitHub,
+firewalld, fail2ban, AUR helper, portable USB installs.
 
 ## Everything optional is optional
 

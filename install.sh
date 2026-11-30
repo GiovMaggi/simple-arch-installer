@@ -21,7 +21,7 @@ readonly RECOMMENDED_DESKTOP_ROOT_GIB=20
 #  config file (--config); anything not preset is asked interactively.
 # ---------------------------------------------------------------------------
 readonly CONFIG_VARS=(
-  DISK INSTALL_MODE FILESYSTEM ENCRYPT SNAPPER SWAP SWAP_SIZE EFI_SIZE
+  DISK INSTALL_MODE FILESYSTEM ENCRYPT SNAPPER SWAP_SIZE EFI_SIZE
   KERNEL KERNEL_HEADERS LTS_FALLBACK KERNEL_PARAMS BOOTLOADER BOOTLOADER_ID OS_PROBER REMOVABLE
   HOST_NAME TIMEZONE LOCALE KEYMAP
   USER_NAME ROOT_SAME_PASSWORD USER_SHELL USER_SUDO
@@ -54,7 +54,9 @@ START_TIME=$SECONDS
 
 # Disk layout (computed by plan_layout)
 LAYOUT_DESC=()
-EFI_PART='' BIOSBOOT_PART='' BOOT_PART='' ROOT_PART='' ROOT_DEV=''
+EFI_PART='' BIOSBOOT_PART='' BOOT_PART='' SWAP_PART='' ROOT_PART='' ROOT_DEV=''
+DISK_LABEL=gpt
+ROLES=() SIZES_MIB=() NUMS=()
 FREE_START=0 FREE_SECTORS=0 SECTOR_SIZE=512
 ROOT_SIZE_GIB=0
 
@@ -617,19 +619,17 @@ ask_questions() {
   ask_choice INSTALL_MODE 'How should the disk be used?' erase \
     erase 'Wipe the whole disk and use it all for Arch (DESTROYS everything on it)' \
     free  'Keep existing partitions (dual-boot) and install into the largest free space'
-  if is_uefi; then
-    ask_text EFI_SIZE 'EFI partition size in GiB' 1 v_size
-  else
-    force_value EFI_SIZE 1 'BIOS systems have no EFI partition'
-  fi
+  # Sizes are automatic (1 GiB /boot/efi or /boot, 4 GiB swap); a config file may override them.
+  [[ -n ${EFI_SIZE+x} ]] || EFI_SIZE=1
+  [[ -n ${SWAP_SIZE+x} ]] || SWAP_SIZE=4
+  v_size "$EFI_SIZE" >/dev/null || die "Invalid EFI_SIZE: $EFI_SIZE"
+  v_size "$SWAP_SIZE" >/dev/null || die "Invalid SWAP_SIZE: $SWAP_SIZE"
   plan_layout
 
   section 'Storage'
-  ask_choice FILESYSTEM 'Root filesystem:' btrfs \
-    btrfs 'Copy-on-write, zstd compression, subvolumes, snapshots' \
+  ask_choice FILESYSTEM 'Filesystem for the root partition:' ext4 \
     ext4  'Classic, rock-solid journaling filesystem' \
-    xfs   'High-performance journaling filesystem' \
-    f2fs  'Flash-friendly filesystem for SSDs/eMMC'
+    btrfs 'Copy-on-write, zstd compression, subvolumes, snapshots'
   ask_yesno ENCRYPT 'Encrypt the root partition with LUKS2 (password asked at every boot)?' no
   if [[ $ENCRYPT == yes ]]; then
     ask_password LUKS_PASSWORD 'Disk encryption passphrase (min 8 characters)' 8
@@ -638,18 +638,6 @@ ask_questions() {
     ask_yesno SNAPPER 'Enable automatic Btrfs snapshots (snapper + pre/post pacman snapshots)?' yes
   else
     force_value SNAPPER no 'snapshots need Btrfs'
-  fi
-  ask_choice SWAP 'Swap:' zram \
-    zram     'Compressed swap in RAM (fast, no disk space used)' \
-    swapfile 'Swap file on the root filesystem' \
-    none     'No swap'
-  if [[ $SWAP == swapfile && $FILESYSTEM == f2fs ]]; then
-    warn 'A swap file on F2FS is not supported by this installer; using zram instead.'
-    SWAP=zram
-  fi
-  if [[ $SWAP == swapfile ]]; then
-    def=$((RAM_GIB > 8 ? 8 : RAM_GIB)); ((def < 2)) && def=2
-    ask_text SWAP_SIZE 'Swap file size in GiB' "$def" v_size
   fi
 
   section 'System'
@@ -664,18 +652,8 @@ ask_questions() {
   else
     force_value LTS_FALLBACK no 'the main kernel is already linux-lts'
   fi
-  if is_uefi; then
-    def=systemd-boot
-    [[ $INSTALL_MODE == free ]] && def=grub
-    ask_choice BOOTLOADER 'Bootloader:' "$def" \
-      grub         'GRUB - detects other operating systems (best for dual-boot)' \
-      systemd-boot 'systemd-boot - minimal and fast'
-    if [[ $INSTALL_MODE == free && $BOOTLOADER == systemd-boot ]]; then
-      warn 'systemd-boot cannot see operating systems on other EFI partitions; use your firmware boot menu to reach them.'
-    fi
-  else
-    force_value BOOTLOADER grub 'BIOS systems use GRUB'
-  fi
+  # GRUB works for both UEFI and legacy BIOS and can read kernels from the root partition.
+  force_value BOOTLOADER grub 'GRUB is the bootloader for both UEFI and BIOS (kernels live on the root partition)'
   if is_uefi; then
     ask_yesno REMOVABLE 'Portable install (USB drive that should boot on any PC)? No firmware boot entry is written' no
   else
@@ -870,77 +848,126 @@ GPU_PKGS=()
 # ---------------------------------------------------------------------------
 used_part_numbers() { sfdisk -d "$1" 2>/dev/null | sed -n -E 's|^/dev/[^ ]*[^0-9]([0-9]+) :.*|\1|p'; }
 
+
+# Partition type for a role, for the current label (gpt or dos).
+role_type() {
+  if [[ $DISK_LABEL == gpt ]]; then
+    case "$1" in
+      esp) echo U ;; biosgrub) echo 21686148-6449-6E6F-744E-656564454649 ;;
+      swap) echo S ;; *) echo L ;;
+    esac
+  else
+    case "$1" in
+      esp) echo ef ;; swap) echo 82 ;; *) echo 83 ;;
+    esac
+  fi
+}
+
+role_desc() {
+  case "$1" in
+    esp)      echo 'EFI system partition (FAT32) -> /boot/efi' ;;
+    biosgrub) echo 'BIOS boot partition (GRUB core, GPT disks only)' ;;
+    boot)     echo '/boot (ext4)' ;;
+    swap)     echo "swap$([[ ${ENCRYPT-} == yes ]] && echo ' (encrypted with a random key at every boot)' || true)" ;;
+    root)     echo 'root (/)' ;;
+  esac
+}
+
+# Layout: UEFI  -> [EFI 1G /boot/efi] [swap 4G] [root = rest]       (GPT)
+#         BIOS  -> [/boot 1G] [swap 4G] [root = rest]               (MBR; GPT + 1M BIOS boot if > 2 TiB)
 plan_layout() {
-  local disk_bytes gib=$((1024 * 1024 * 1024)) efi_gib=${EFI_SIZE:-1}
-  LAYOUT_DESC=()
+  local mib=$((1024 * 1024)) disk_bytes need_mib total_mib i
+  LAYOUT_DESC=() ROLES=() SIZES_MIB=() NUMS=()
+  EFI_PART='' BIOSBOOT_PART='' BOOT_PART='' SWAP_PART='' ROOT_PART=''
   disk_bytes=$(lsblk -dbno SIZE "$DISK")
 
   if [[ $INSTALL_MODE == erase ]]; then
-    local overhead
-    if is_uefi; then overhead=$((efi_gib * gib)); else overhead=$((gib + 1024 * 1024)); fi
-    ROOT_SIZE_GIB=$(((disk_bytes - overhead) / gib))
-    ((ROOT_SIZE_GIB >= MIN_ROOT_GIB)) || die "$DISK is too small ($(human_bytes "$disk_bytes")); at least $((MIN_ROOT_GIB + efi_gib)) GiB is needed."
-    if is_uefi; then
-      EFI_PART=$(part_path "$DISK" 1); ROOT_PART=$(part_path "$DISK" 2)
-      LAYOUT_DESC+=("$EFI_PART  ${efi_gib} GiB  EFI system partition (FAT32, /boot)")
-    else
-      BIOSBOOT_PART=$(part_path "$DISK" 1); BOOT_PART=$(part_path "$DISK" 2); ROOT_PART=$(part_path "$DISK" 3)
-      LAYOUT_DESC+=("$BIOSBOOT_PART  1 MiB  BIOS boot partition (for GRUB)")
-      LAYOUT_DESC+=("$BOOT_PART  1 GiB  /boot (ext4)")
-    fi
-    LAYOUT_DESC+=("$ROOT_PART  ~${ROOT_SIZE_GIB} GiB  root (/)")
-    return 0
-  fi
-
-  # --- free-space mode: keep existing partitions, use the largest gap ---
-  if ((DRY_RUN)) && [[ $EUID -ne 0 ]]; then
-    LAYOUT_DESC+=("(free-space layout is computed when run as root)")
-    return 0
-  fi
-  if ! sfdisk -d "$DISK" 2>/dev/null | grep -q '^label: gpt'; then
-    die "Free-space mode needs a GPT partition table, and $DISK has none (or uses MBR). Choose 'erase' instead."
-  fi
-  SECTOR_SIZE=$(blockdev --getss "$DISK")
-  local start end cur best_start=0 best_sectors=0 align
-  while read -r start end; do
-    cur=$((end - start + 1))
-    if ((cur > best_sectors)); then best_start=$start; best_sectors=$cur; fi
-  done < <(sfdisk --list-free "$DISK" 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {print $1, $2}')
-  ((best_sectors > 0)) || die "No unallocated space found on $DISK. Shrink a partition first (e.g. from Windows Disk Management)."
-
-  align=$((1024 * 1024 / SECTOR_SIZE))
-  FREE_START=$(((best_start + align - 1) / align * align))
-  local free_end=$(((best_start + best_sectors) / align * align - 1))
-  FREE_SECTORS=$((free_end - FREE_START + 1))
-  ((FREE_SECTORS > 0)) || die 'The free space is too small after alignment.'
-
-  local need_overhead
-  if is_uefi; then need_overhead=$((efi_gib * gib / SECTOR_SIZE)); else need_overhead=$(((gib + 1024 * 1024) / SECTOR_SIZE)); fi
-  ROOT_SIZE_GIB=$(((FREE_SECTORS - need_overhead) * SECTOR_SIZE / gib))
-  ((ROOT_SIZE_GIB >= MIN_ROOT_GIB)) || die "Largest free space is $(human_bytes $((FREE_SECTORS * SECTOR_SIZE))); at least $((MIN_ROOT_GIB + efi_gib)) GiB is needed."
-
-  local -a used=() nums=()
-  mapfile -t used < <(used_part_numbers "$DISK")
-  local n
-  for n in $(seq 1 128); do
-    contains "$n" "${used[@]}" || nums+=("$n")
-    ((${#nums[@]} >= 3)) && break
-  done
-  if is_uefi; then
-    EFI_PART=$(part_path "$DISK" "${nums[0]}"); ROOT_PART=$(part_path "$DISK" "${nums[1]}")
-    LAYOUT_DESC+=("$EFI_PART  ${efi_gib} GiB  NEW EFI system partition for Arch (FAT32, /boot)")
+    if is_uefi || ((disk_bytes > 2 * 1024 * 1024 * mib)); then DISK_LABEL=gpt; else DISK_LABEL=dos; fi
   else
-    BIOSBOOT_PART=$(part_path "$DISK" "${nums[0]}"); BOOT_PART=$(part_path "$DISK" "${nums[1]}"); ROOT_PART=$(part_path "$DISK" "${nums[2]}")
-    LAYOUT_DESC+=("$BIOSBOOT_PART  1 MiB  NEW BIOS boot partition")
-    LAYOUT_DESC+=("$BOOT_PART  1 GiB  NEW /boot (ext4)")
+    if ((DRY_RUN)) && [[ $EUID -ne 0 ]]; then
+      LAYOUT_DESC+=("(free-space layout is computed when run as root)")
+      return 0
+    fi
+    DISK_LABEL=$(sfdisk -d "$DISK" 2>/dev/null | sed -n 's/^label: //p')
+    [[ $DISK_LABEL == gpt || $DISK_LABEL == dos ]] \
+      || die "$DISK has no partition table, so there is nothing to keep. Choose 'erase' instead."
+    if is_uefi && [[ $DISK_LABEL == dos ]]; then
+      die "$DISK uses an MBR partition table; UEFI installs into free space need GPT. Choose 'erase' or convert the disk."
+    fi
   fi
-  LAYOUT_DESC+=("$ROOT_PART  ~${ROOT_SIZE_GIB} GiB  NEW root (/)")
-  LAYOUT_DESC+=("All existing partitions on $DISK are left untouched.")
+
+  if is_uefi; then
+    ROLES=(esp swap root)
+  elif [[ $DISK_LABEL == gpt ]]; then
+    ROLES=(biosgrub boot swap root)
+  else
+    ROLES=(boot swap root)
+  fi
+  for i in "${!ROLES[@]}"; do
+    case "${ROLES[i]}" in
+      esp|boot) SIZES_MIB+=($((EFI_SIZE * 1024))) ;;
+      biosgrub) SIZES_MIB+=(1) ;;
+      swap)     SIZES_MIB+=($((SWAP_SIZE * 1024))) ;;
+      root)     SIZES_MIB+=(0) ;;
+    esac
+  done
+  need_mib=0
+  for i in "${SIZES_MIB[@]}"; do need_mib=$((need_mib + i)); done
+
+  if [[ $INSTALL_MODE == erase ]]; then
+    total_mib=$((disk_bytes / mib - 2))   # partition-table overhead
+    NUMS=()
+    for i in "${!ROLES[@]}"; do NUMS+=($((i + 1))); done
+  else
+    SECTOR_SIZE=$(blockdev --getss "$DISK")
+    local start end cur best_start=0 best_sectors=0 align free_end
+    while read -r start end; do
+      cur=$((end - start + 1))
+      if ((cur > best_sectors)); then best_start=$start; best_sectors=$cur; fi
+    done < <(sfdisk --list-free "$DISK" 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {print $1, $2}')
+    ((best_sectors > 0)) || die "No unallocated space found on $DISK. Shrink a partition first (e.g. from Windows Disk Management)."
+    align=$((mib / SECTOR_SIZE))
+    FREE_START=$(((best_start + align - 1) / align * align))
+    free_end=$(((best_start + best_sectors) / align * align - 1))
+    FREE_SECTORS=$((free_end - FREE_START + 1))
+    ((FREE_SECTORS > 0)) || die 'The free space is too small after alignment.'
+    total_mib=$((FREE_SECTORS * SECTOR_SIZE / mib))
+
+    local -a used=()
+    local n max=128
+    mapfile -t used < <(used_part_numbers "$DISK")
+    if [[ $DISK_LABEL == dos ]]; then
+      max=4
+      for n in "${used[@]}"; do
+        ((n > 4)) && die "$DISK has logical partitions (MBR extended partition); this installer cannot add to it. Choose 'erase' or use GPT."
+      done
+    fi
+    for n in $(seq 1 "$max"); do
+      contains "$n" "${used[@]}" || NUMS+=("$n")
+      ((${#NUMS[@]} >= ${#ROLES[@]})) && break
+    done
+    ((${#NUMS[@]} >= ${#ROLES[@]})) || die "An MBR disk holds at most 4 primary partitions and $DISK has only ${#NUMS[@]} free slot(s); ${#ROLES[@]} are needed."
+  fi
+
+  ROOT_SIZE_GIB=$(((total_mib - need_mib) / 1024))
+  ((ROOT_SIZE_GIB >= MIN_ROOT_GIB)) || die "Not enough space: $((total_mib / 1024)) GiB available, at least $((need_mib / 1024 + MIN_ROOT_GIB)) GiB is needed (boot + ${SWAP_SIZE} GiB swap + ${MIN_ROOT_GIB} GiB root)."
+
+  local dev size new=''
+  [[ $INSTALL_MODE == free ]] && new='NEW '
+  for i in "${!ROLES[@]}"; do
+    dev=$(part_path "$DISK" "${NUMS[i]}")
+    case "${ROLES[i]}" in
+      esp) EFI_PART=$dev ;; biosgrub) BIOSBOOT_PART=$dev ;; boot) BOOT_PART=$dev ;;
+      swap) SWAP_PART=$dev ;; root) ROOT_PART=$dev ;;
+    esac
+    if ((SIZES_MIB[i] == 0)); then size="~${ROOT_SIZE_GIB} GiB"
+    elif ((SIZES_MIB[i] < 1024)); then size="${SIZES_MIB[i]} MiB"
+    else size="$((SIZES_MIB[i] / 1024)) GiB"; fi
+    LAYOUT_DESC+=("$(printf '%-16s %-9s %s%s' "$dev" "$size" "$new" "$(role_desc "${ROLES[i]}")")")
+  done
+  LAYOUT_DESC+=("Partition table: $([[ $DISK_LABEL == gpt ]] && echo GPT || echo 'MBR (msdos)')$([[ $INSTALL_MODE == free ]] && echo " - existing partitions on $DISK are left untouched" || true)")
 }
 
-# ---------------------------------------------------------------------------
-#  Package selection
-# ---------------------------------------------------------------------------
 build_package_list() {
   CORE_PKGS=(base "$KERNEL" sudo nano)
   [[ $LINUX_FIRMWARE == yes ]] && CORE_PKGS+=(linux-firmware)
@@ -960,8 +987,6 @@ build_package_list() {
   CORE_PKGS+=(e2fsprogs dosfstools)
   case "$FILESYSTEM" in
     btrfs) CORE_PKGS+=(btrfs-progs) ;;
-    xfs)   CORE_PKGS+=(xfsprogs) ;;
-    f2fs)  CORE_PKGS+=(f2fs-tools) ;;
   esac
   [[ $ENCRYPT == yes ]] && CORE_PKGS+=(cryptsetup)
   if [[ $BOOTLOADER == grub ]]; then
@@ -983,7 +1008,6 @@ build_package_list() {
     zsh)  OPT_PKGS+=(zsh zsh-completions zsh-autosuggestions zsh-syntax-highlighting grml-zsh-config) ;;
     fish) OPT_PKGS+=(fish) ;;
   esac
-  [[ $SWAP == zram ]] && OPT_PKGS+=(zram-generator)
   [[ $SSH == yes ]] && CORE_PKGS+=(openssh)
   [[ $FIREWALL == yes ]] && OPT_PKGS+=(firewalld)
   [[ $FAIL2BAN == yes ]] && OPT_PKGS+=(fail2ban nftables)
@@ -1083,7 +1107,6 @@ collect_services() {
   [[ $PRINTING == yes ]] && SERVICES+=(cups.socket)
   [[ $SNAPPER == yes ]] && SERVICES+=(snapper-timeline.timer snapper-cleanup.timer)
   [[ $SNAPPER == yes && $BOOTLOADER == grub ]] && SERVICES+=(grub-btrfsd.service)
-  [[ $BOOTLOADER == systemd-boot ]] && SERVICES+=(systemd-boot-update.service)
   [[ $VM_TOOLS == yes ]] && case "$VIRT" in
     kvm|qemu) SERVICES+=(qemu-guest-agent.service) ;;
     oracle)   SERVICES+=(vboxservice.service) ;;
@@ -1124,7 +1147,7 @@ show_summary() {
     'Mode' "$([[ $INSTALL_MODE == erase ]] && echo "${C_RED}${C_BOLD}ERASE ENTIRE DISK${C_RESET}" || echo 'Install into free space (keep existing data)')" \
     'Boot mode' "${BOOT_MODE^^}" \
     'Filesystem' "$FILESYSTEM$([[ $ENCRYPT == yes ]] && echo ' on LUKS2 encryption')$([[ $SNAPPER == yes ]] && echo ', snapper snapshots')" \
-    'Swap' "$SWAP$([[ $SWAP == swapfile ]] && echo " (${SWAP_SIZE} GiB)")" \
+    'Swap' "${SWAP_SIZE} GiB partition$([[ $ENCRYPT == yes ]] && echo ' (encrypted, random key each boot)' || echo ' (hibernation-ready)')" \
     'Kernel' "$KERNEL$([[ $LTS_FALLBACK == yes ]] && echo ' + linux-lts')$([[ $KERNEL_HEADERS == yes ]] && echo ' (with headers)')" \
     'Bootloader' "$BOOTLOADER$([[ $OS_PROBER == yes ]] && echo ' + detect other OSes')$([[ $REMOVABLE == yes ]] && echo ' (portable: fallback path, no NVRAM entry)')" \
     'Hostname' "$HOST_NAME" \
@@ -1245,9 +1268,10 @@ prepare_live_env() {
   validate_packages
 }
 
+
 partition_disk() {
   step "Partitioning $DISK"
-  local sw
+  local sw i line script='' s sectors
   # Only deactivate swap that lives on the target disk.
   for sw in $(lsblk -nrpo NAME "$DISK"); do swapoff "$sw" 2>/dev/null || true; done
 
@@ -1256,46 +1280,37 @@ partition_disk() {
     local p
     for p in $(lsblk -nrpo NAME "$DISK" | tail -n +2); do wipefs -af "$p" >/dev/null 2>&1 || true; done
     wipefs -af "$DISK" >/dev/null
-    if is_uefi; then
-      sfdisk --wipe always --wipe-partitions always "$DISK" <<EOF
-label: gpt
-size=${EFI_SIZE}GiB, type=U, name="EFI"
-type=L, name="ArchRoot"
-EOF
-    else
-      sfdisk --wipe always --wipe-partitions always "$DISK" <<EOF
-label: gpt
-size=1MiB, type=21686148-6449-6E6F-744E-656564454649, name="BIOSBoot"
-size=1GiB, type=L, name="ArchBoot"
-type=L, name="ArchRoot"
-EOF
-    fi
+    script="label: $DISK_LABEL"$'\n'
+    for i in "${!ROLES[@]}"; do
+      line=''
+      ((SIZES_MIB[i] > 0)) && line+="size=${SIZES_MIB[i]}MiB, "
+      line+="type=$(role_type "${ROLES[i]}")"
+      [[ $DISK_LABEL == gpt ]] && line+=", name=\"Arch-${ROLES[i]}\""
+      [[ $DISK_LABEL == dos && ${ROLES[i]} == boot ]] && line+=', bootable'
+      script+="$line"$'\n'
+    done
+    sfdisk --wipe always --wipe-partitions always "$DISK" <<<"$script"
   else
-    local gib=$((1024 * 1024 * 1024)) s=$FREE_START efi biosb boot root_sectors
-    if is_uefi; then
-      efi=$((EFI_SIZE * gib / SECTOR_SIZE))
-      root_sectors=$((FREE_SECTORS - efi))
-      sfdisk --append --wipe-partitions always "$DISK" <<EOF
-$EFI_PART : start=$s, size=$efi, type=U, name="ArchEFI"
-$ROOT_PART : start=$((s + efi)), size=$root_sectors, type=L, name="ArchRoot"
-EOF
-    else
-      biosb=$((1024 * 1024 / SECTOR_SIZE))
-      boot=$((gib / SECTOR_SIZE))
-      root_sectors=$((FREE_SECTORS - biosb - boot))
-      sfdisk --append --wipe-partitions always "$DISK" <<EOF
-$BIOSBOOT_PART : start=$s, size=$biosb, type=21686148-6449-6E6F-744E-656564454649, name="BIOSBoot"
-$BOOT_PART : start=$((s + biosb)), size=$boot, type=L, name="ArchBoot"
-$ROOT_PART : start=$((s + biosb + boot)), size=$root_sectors, type=L, name="ArchRoot"
-EOF
-    fi
+    s=$FREE_START
+    for i in "${!ROLES[@]}"; do
+      if ((SIZES_MIB[i] > 0)); then
+        sectors=$((SIZES_MIB[i] * 1024 * 1024 / SECTOR_SIZE))
+      else
+        sectors=$((FREE_START + FREE_SECTORS - s))
+      fi
+      line="$(part_path "$DISK" "${NUMS[i]}") : start=$s, size=$sectors, type=$(role_type "${ROLES[i]}")"
+      [[ $DISK_LABEL == gpt ]] && line+=", name=\"Arch-${ROLES[i]}\""
+      script+="$line"$'\n'
+      s=$((s + sectors))
+    done
+    sfdisk --append --wipe-partitions always "$DISK" <<<"$script"
   fi
   reload_partitions "$DISK"
   local part
-  for part in "$EFI_PART" "$BIOSBOOT_PART" "$BOOT_PART" "$ROOT_PART"; do
+  for part in "$EFI_PART" "$BIOSBOOT_PART" "$BOOT_PART" "$SWAP_PART" "$ROOT_PART"; do
     [[ -n $part ]] && wait_for_block "$part"
   done
-  lsblk -o NAME,SIZE,TYPE,PARTLABEL "$DISK" | sed 's/^/    /'
+  lsblk -o NAME,SIZE,TYPE,PARTTYPENAME "$DISK" | sed 's/^/    /'
 }
 
 format_and_mount() {
@@ -1308,14 +1323,25 @@ format_and_mount() {
     sub "Boot partition $BOOT_PART -> ext4"
     mkfs.ext4 -q -F -L archboot "$BOOT_PART"
   fi
+  if [[ $ENCRYPT == yes ]]; then
+    sub "Swap partition $SWAP_PART -> encrypted with a fresh random key at every boot"
+    wipefs -af "$SWAP_PART" >/dev/null
+  else
+    sub "Swap partition $SWAP_PART -> swap"
+    mkswap -L archswap "$SWAP_PART" >/dev/null
+  fi
 
   ROOT_DEV=$ROOT_PART
   local TRIM_LUKS_FLAGS=''
   [[ $TRIM == yes ]] && TRIM_LUKS_FLAGS='--allow-discards --persistent'
   if [[ $ENCRYPT == yes ]]; then
-    sub "Encrypting $ROOT_PART with LUKS2 (argon2id)..."
+    # On UEFI, /boot lives inside the encrypted root, so GRUB must unlock it: GRUB only
+    # supports the pbkdf2 key-derivation function. On BIOS, /boot is separate -> argon2id.
+    local kdf=argon2id
+    is_uefi && kdf=pbkdf2
+    sub "Encrypting $ROOT_PART with LUKS2 ($kdf)..."
     printf '%s' "$LUKS_PASSWORD" | cryptsetup luksFormat --type luks2 --batch-mode --label ArchLUKS \
-      --pbkdf argon2id --key-file=- "$ROOT_PART"
+      --pbkdf "$kdf" --key-file=- "$ROOT_PART"
     printf '%s' "$LUKS_PASSWORD" | cryptsetup open ${TRIM_LUKS_FLAGS} --key-file=- "$ROOT_PART" "$CRYPT_NAME"
     ROOT_DEV=/dev/mapper/$CRYPT_NAME
     [[ $TRIM == yes ]] && sub 'TRIM allowed through encryption (stored in the LUKS header)'
@@ -1324,8 +1350,6 @@ format_and_mount() {
   sub "Root $ROOT_DEV -> $FILESYSTEM"
   case "$FILESYSTEM" in
     ext4)  mkfs.ext4 -q -F -L archroot "$ROOT_DEV" ;;
-    xfs)   mkfs.xfs -q -f -L archroot "$ROOT_DEV" ;;
-    f2fs)  mkfs.f2fs -q -f -l archroot -O extra_attr,inode_checksum,sb_checksum,compression "$ROOT_DEV" >/dev/null ;;
     btrfs) mkfs.btrfs -q -f -L archroot "$ROOT_DEV" ;;
   esac
 
@@ -1334,27 +1358,21 @@ format_and_mount() {
     local sv opts='noatime,compress=zstd:1,space_cache=v2'
     mount "$ROOT_DEV" "$MNT"
     for sv in @ @home @log @pkg; do btrfs subvolume create "$MNT/$sv" >/dev/null; done
-    [[ $SWAP == swapfile ]] && btrfs subvolume create "$MNT/@swap" >/dev/null
     umount "$MNT"
     mount -o "$opts,subvol=@" "$ROOT_DEV" "$MNT"
     mkdir -p "$MNT"/{home,var/log,var/cache/pacman/pkg}
     mount -o "$opts,subvol=@home" "$ROOT_DEV" "$MNT/home"
     mount -o "$opts,subvol=@log" "$ROOT_DEV" "$MNT/var/log"
     mount -o "$opts,subvol=@pkg" "$ROOT_DEV" "$MNT/var/cache/pacman/pkg"
-    if [[ $SWAP == swapfile ]]; then
-      mkdir -p "$MNT/swap"
-      mount -o "noatime,subvol=@swap" "$ROOT_DEV" "$MNT/swap"
-    fi
-    sub 'Btrfs subvolumes: @ (/), @home, @log (/var/log), @pkg (pacman cache)'"$([[ $SWAP == swapfile ]] && echo ', @swap')"
-  elif [[ $FILESYSTEM == f2fs ]]; then
-    mount -o compress_algorithm=zstd:6,compress_chksum,atgc,gc_merge,lazytime "$ROOT_DEV" "$MNT"
+    sub 'Btrfs subvolumes: @ (/), @home, @log (/var/log), @pkg (pacman cache)'
   else
     mount -o noatime "$ROOT_DEV" "$MNT"
   fi
-  mkdir -p "$MNT/boot"
   if is_uefi; then
-    mount -o fmask=0077,dmask=0077 "$EFI_PART" "$MNT/boot"
+    mkdir -p "$MNT/boot/efi"
+    mount -o fmask=0077,dmask=0077 "$EFI_PART" "$MNT/boot/efi"
   else
+    mkdir -p "$MNT/boot"
     mount "$BOOT_PART" "$MNT/boot"
   fi
   findmnt -R "$MNT" -o TARGET,SOURCE,FSTYPE | sed 's/^/    /'
@@ -1366,47 +1384,33 @@ install_base() {
   mkdir -p "$MNT/etc"
   printf 'KEYMAP=%s\n' "$KEYMAP" > "$MNT/etc/vconsole.conf"
   pacstrap -K "$MNT" "${CORE_PKGS[@]}" "${OPT_PKGS[@]}"
+  stop_gpg_agents
+}
+
+# pacman's keyring setup leaves gpg-agent running inside the target, which keeps it busy.
+stop_gpg_agents() {
+  gpgconf --homedir "$MNT/etc/pacman.d/gnupg" --kill all 2>/dev/null || true
+  [[ -x $MNT/usr/bin/gpgconf ]] && in_chroot gpgconf --homedir /etc/pacman.d/gnupg --kill all 2>/dev/null || true
+  return 0
 }
 
 make_swap_and_fstab() {
   step 'Swap and fstab'
-  local swapfile=''
-  if [[ $SWAP == swapfile ]]; then
-    if [[ $FILESYSTEM == btrfs ]]; then
-      swapfile=/swap/swapfile
-      btrfs filesystem mkswapfile --size "${SWAP_SIZE}g" --uuid clear "$MNT$swapfile" >/dev/null
-    else
-      swapfile=/swapfile
-      sub "Writing a ${SWAP_SIZE} GiB swap file..."
-      dd if=/dev/zero of="$MNT$swapfile" bs=1M count=$((SWAP_SIZE * 1024)) status=none
-      chmod 600 "$MNT$swapfile"
-      mkswap "$MNT$swapfile" >/dev/null
-    fi
-  fi
-
-  genfstab -U "$MNT" > "$MNT/etc/fstab"
+  # genfstab also lists every swap active on the live system; drop those and add ours below.
+  genfstab -U "$MNT" | awk '$3 != "swap"' > "$MNT/etc/fstab"
   # Pin subvolumes by name only, so snapshot rollbacks keep working.
   [[ $FILESYSTEM == btrfs ]] && sed -i -E 's/,subvolid=[0-9]+//' "$MNT/etc/fstab"
-  if [[ -n $swapfile ]]; then
-    printf '\n# swap file\n%s none swap defaults 0 0\n' "$swapfile" >> "$MNT/etc/fstab"
-    sub "Swap file: $swapfile (${SWAP_SIZE} GiB)"
+  if [[ $ENCRYPT == yes ]]; then
+    local partuuid
+    partuuid=$(blkid -s PARTUUID -o value "$SWAP_PART")
+    [[ -n $partuuid ]] || die "Could not read the PARTUUID of $SWAP_PART."
+    printf '# Swap, re-encrypted with a random key at every boot (no hibernation)\ncryptswap PARTUUID=%s /dev/urandom swap,cipher=aes-xts-plain64,size=512,sector-size=4096\n' \
+      "$partuuid" >> "$MNT/etc/crypttab"
+    printf '\n# swap partition (encrypted)\n/dev/mapper/cryptswap none swap defaults 0 0\n' >> "$MNT/etc/fstab"
+  else
+    printf '\n# swap partition\nUUID=%s none swap defaults 0 0\n' "$(blkid -s UUID -o value "$SWAP_PART")" >> "$MNT/etc/fstab"
   fi
-  if [[ $SWAP == zram ]]; then
-    cat > "$MNT/etc/systemd/zram-generator.conf" <<'EOF'
-[zram0]
-zram-size = min(ram / 2, 8192)
-compression-algorithm = zstd
-swap-priority = 100
-EOF
-    cat > "$MNT/etc/sysctl.d/99-zram.conf" <<'EOF'
-# Tuned for zram (see https://wiki.archlinux.org/title/Zram)
-vm.swappiness = 180
-vm.watermark_boost_factor = 0
-vm.watermark_scale_factor = 125
-vm.page-cluster = 0
-EOF
-    sub 'zram swap: half of RAM (max 8 GiB), zstd compressed'
-  fi
+  sub "Swap: $SWAP_PART (${SWAP_SIZE} GiB)"
   sed 's/^/    /' "$MNT/etc/fstab" | grep -v '^    #' | grep -v '^    $' || true
 }
 
@@ -1492,8 +1496,23 @@ configure_initramfs() {
       [[ $hooks == *" encrypt "* ]] || sed -i -E '/^HOOKS=/ s/ filesystems/ encrypt filesystems/' "$conf"
     fi
     sub "Added the encryption hook: $(grep -E '^HOOKS=' "$conf")"
+    if is_uefi; then
+      # GRUB asks for the passphrase to read /boot; a key file inside the (encrypted)
+      # initramfs then unlocks root again so you only type it once.
+      local key=/etc/cryptsetup-keys.d/$CRYPT_NAME.key
+      install -d -m 700 "$MNT/etc/cryptsetup-keys.d"
+      dd if=/dev/urandom of="$MNT$key" bs=512 count=4 status=none
+      chmod 600 "$MNT$key"
+      printf '%s' "$LUKS_PASSWORD" | cryptsetup luksAddKey --batch-mode --pbkdf pbkdf2 --key-file=- "$ROOT_PART" "$MNT$key"
+      sed -i -E "s|^FILES=\(\)|FILES=($key)|; s|^FILES=\((.+)\)|FILES=(\1 $key)|" "$conf"
+      grep -q "^FILES=.*$key" "$conf" || echo "FILES=($key)" >> "$conf"
+      sub 'Key file added to the initramfs so the passphrase is asked only once (by GRUB)'
+    fi
+  elif [[ ! $hooks =~ [\(\ ]systemd[\ \)] && $hooks != *" resume "* ]]; then
+    sed -i -E '/^HOOKS=/ s/ filesystems/ resume filesystems/' "$conf"
   fi
   in_chroot mkinitcpio -P
+  chmod 600 "$MNT"/boot/initramfs-*.img
 }
 
 configure_users() {
@@ -1728,25 +1747,27 @@ enable_services() {
   return 0
 }
 
+
+# Extra parameters for GRUB_CMDLINE_LINUX (grub-mkconfig adds root= and btrfs subvol itself).
 kernel_cmdline_root() {
-  local root_uuid luks_uuid params=''
+  local luks_uuid params='' key=/etc/cryptsetup-keys.d/$CRYPT_NAME.key
   if [[ $ENCRYPT == yes ]]; then
     luks_uuid=$(blkid -s UUID -o value "$ROOT_PART")
     if grep -qE '^HOOKS=.*sd-encrypt' "$MNT/etc/mkinitcpio.conf"; then
-      params="rd.luks.name=$luks_uuid=$CRYPT_NAME root=/dev/mapper/$CRYPT_NAME"
+      params="rd.luks.name=$luks_uuid=$CRYPT_NAME"
+      is_uefi && params+=" rd.luks.key=$luks_uuid=$key"
     else
-      params="cryptdevice=UUID=$luks_uuid:$CRYPT_NAME$([[ $TRIM == yes ]] && echo ':allow-discards' || true) root=/dev/mapper/$CRYPT_NAME"
+      params="cryptdevice=UUID=$luks_uuid:$CRYPT_NAME$([[ $TRIM == yes ]] && echo ':allow-discards' || true)"
+      is_uefi && params+=" cryptkey=rootfs:$key"
     fi
+    params+=" root=/dev/mapper/$CRYPT_NAME"
   else
-    root_uuid=$(blkid -s UUID -o value "$ROOT_DEV")
-    params="root=UUID=$root_uuid"
+    # Lets the kernel resume from hibernation in the swap partition.
+    params="resume=UUID=$(blkid -s UUID -o value "$SWAP_PART")"
   fi
-  [[ $FILESYSTEM == btrfs ]] && params+=' rootflags=subvol=@'
   echo "$params"
 }
 
-# Adds GRUB entries that chainload bootloaders found on OTHER EFI partitions
-# (Windows, other distros), which os-prober can miss when Arch has its own ESP.
 write_other_esp_entries() {
   local outf=$MNT/etc/grub.d/25_other_esp esp uuid mp file rel label dir key n=0
   local -A seen=()
@@ -1793,70 +1814,38 @@ EOF
   return 0
 }
 
+
 install_bootloader() {
-  step "Installing the bootloader ($BOOTLOADER)"
-  local cmdline_root extra=''
-  cmdline_root=$(kernel_cmdline_root)
+  step "Installing the bootloader (GRUB, ${BOOT_MODE^^})"
+  local extra='' g=$MNT/etc/default/grub
   [[ $QUIET_BOOT == yes ]] && extra='loglevel=3 quiet'
   [[ -n $KERNEL_PARAMS ]] && extra+=" $KERNEL_PARAMS"
   extra=${extra# }
 
-  if [[ $BOOTLOADER == grub ]]; then
-    local g=$MNT/etc/default/grub
-    set_conf "$g" GRUB_TIMEOUT 5
-    set_conf "$g" GRUB_CMDLINE_LINUX_DEFAULT "$extra"
-    if [[ $ENCRYPT == yes ]]; then
-      set_conf "$g" GRUB_CMDLINE_LINUX "${cmdline_root% rootflags=*}"
-    fi
-    if [[ $OS_PROBER == yes ]]; then
-      set_conf "$g" GRUB_DISABLE_OS_PROBER false
-    fi
-    if is_uefi && [[ $REMOVABLE == yes ]]; then
-      in_chroot grub-install --target=x86_64-efi --efi-directory=/boot --removable --no-nvram --recheck
-    elif is_uefi; then
-      in_chroot grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id="$BOOTLOADER_ID" --recheck
-      if [[ $UEFI_FALLBACK == yes ]]; then
-        # Fallback path, for firmware that forgets its boot entries.
-        in_chroot grub-install --target=x86_64-efi --efi-directory=/boot --removable --recheck
-      fi
-      if [[ $INSTALL_MODE == free && $OS_PROBER == yes ]]; then
-        write_other_esp_entries
-      fi
-    else
-      in_chroot grub-install --target=i386-pc --recheck "$DISK"
-    fi
-    in_chroot grub-mkconfig -o /boot/grub/grub.cfg
-  else
-    if [[ $REMOVABLE == yes ]]; then
-      in_chroot bootctl --esp-path=/boot --no-variables install
-    else
-      in_chroot bootctl --esp-path=/boot install
-    fi
-    cat > "$MNT/boot/loader/loader.conf" <<EOF
-default  ${BOOTLOADER_ID,,}-$KERNEL.conf
-timeout  3
-console-mode max
-editor   no
-EOF
-    local k ucode_lines='' has_ucode_hook=0 entry
-    grep -qE '^HOOKS=.*\bmicrocode\b' "$MNT/etc/mkinitcpio.conf" && has_ucode_hook=1
-    if ((!has_ucode_hook)); then
-      [[ -f $MNT/boot/intel-ucode.img ]] && ucode_lines+='initrd  /intel-ucode.img'$'\n'
-      [[ -f $MNT/boot/amd-ucode.img ]] && ucode_lines+='initrd  /amd-ucode.img'$'\n'
-    fi
-    local -a kernels=("$KERNEL")
-    [[ $LTS_FALLBACK == yes ]] && kernels+=(linux-lts)
-    for k in "${kernels[@]}"; do
-      entry=$MNT/boot/loader/entries/${BOOTLOADER_ID,,}-$k.conf
-      printf 'title   Arch Linux (%s)\nlinux   /vmlinuz-%s\n%sinitrd  /initramfs-%s.img\noptions %s rw %s\n' \
-        "$k" "$k" "$ucode_lines" "$k" "$cmdline_root" "$extra" > "$entry"
-      if [[ -f $MNT/boot/initramfs-$k-fallback.img ]]; then
-        printf 'title   Arch Linux (%s, fallback initramfs)\nlinux   /vmlinuz-%s\n%sinitrd  /initramfs-%s-fallback.img\noptions %s rw\n' \
-          "$k" "$k" "$ucode_lines" "$k" "$cmdline_root" > "${entry%.conf}-fallback.conf"
-      fi
-    done
-    sub "Boot entries: $(cd "$MNT/boot/loader/entries" && echo *.conf)"
+  set_conf "$g" GRUB_TIMEOUT 5
+  set_conf "$g" GRUB_CMDLINE_LINUX_DEFAULT "$extra"
+  set_conf "$g" GRUB_CMDLINE_LINUX "$(kernel_cmdline_root)"
+  if [[ $ENCRYPT == yes ]] && is_uefi; then
+    set_conf "$g" GRUB_ENABLE_CRYPTODISK y
+    sub 'GRUB will ask for the disk passphrase (unlocking takes a few seconds)'
   fi
+  [[ $OS_PROBER == yes ]] && set_conf "$g" GRUB_DISABLE_OS_PROBER false
+
+  if is_uefi && [[ $REMOVABLE == yes ]]; then
+    in_chroot grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram --recheck
+  elif is_uefi; then
+    in_chroot grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id="$BOOTLOADER_ID" --recheck
+    if [[ $UEFI_FALLBACK == yes ]]; then
+      # Fallback path, for firmware that forgets its boot entries.
+      in_chroot grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --recheck
+    fi
+    if [[ $INSTALL_MODE == free && $OS_PROBER == yes ]]; then
+      write_other_esp_entries
+    fi
+  else
+    in_chroot grub-install --target=i386-pc --recheck "$DISK"
+  fi
+  in_chroot grub-mkconfig -o /boot/grub/grub.cfg
 }
 
 install_aur_helper() {
@@ -1892,7 +1881,15 @@ finish_install() {
   fi
 
   sub 'Unmounting...'
-  umount -R "$MNT"
+  stop_gpg_agents
+  sync
+  if ! umount -R "$MNT" 2>/dev/null; then
+    sleep 2
+    if ! umount -R "$MNT" 2>/dev/null; then
+      warn "Something still uses $MNT; detaching it lazily (it is released when the process exits)."
+      umount -Rl "$MNT"
+    fi
+  fi
   [[ $ENCRYPT == yes ]] && cryptsetup close "$CRYPT_NAME"
   INSTALL_DONE=1
 }
@@ -1946,8 +1943,8 @@ run_install() {
   chmod 600 "$LOG_FILE"
   exec > >(tee -a "$LOG_FILE") 2>&1
   info "Logging to $LOG_FILE"
-  STEP_TOTAL=12
-  [[ $AUR_HELPER != none ]] && STEP_TOTAL=13
+  STEP_TOTAL=14
+  [[ $AUR_HELPER != none ]] && STEP_TOTAL=$((STEP_TOTAL + 1))
   [[ $SSH == yes ]] && STEP_TOTAL=$((STEP_TOTAL + 1))
 
   prepare_live_env
