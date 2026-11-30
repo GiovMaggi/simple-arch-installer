@@ -28,6 +28,8 @@ readonly CONFIG_VARS=(
   DESKTOP DESKTOP_APPS GPU_DRIVER BLUETOOTH PRINTING FLATPAK
   NETWORK SSH SSH_PORT SSH_ROOT_LOGIN SSH_PASSWORD_AUTH SSH_KEYS SSH_GITHUB_USER FIREWALL FAIL2BAN
   MULTILIB AUR_HELPER EXTRA_PACKAGES MIRROR_COUNTRY AFTER_INSTALL
+  MICROCODE LINUX_FIRMWARE BASIC_TOOLS TIME_SYNC TRIM PACMAN_TWEAKS CACHE_CLEANUP MIRROR_REFRESH
+  COPY_WIFI VM_TOOLS LAPTOP_POWER UEFI_FALLBACK QUIET_BOOT
 )
 readonly SECRET_VARS=(USER_PASSWORD ROOT_PASSWORD LUKS_PASSWORD)
 
@@ -345,6 +347,44 @@ ask_password() {  # ask_password VAR "Question" min_length
     read -r -s -p "${C_BOLD}Repeat to confirm${C_RESET}: " p2 || die 'Input closed.'; echo
     if [[ $p1 == "$p2" ]]; then printf -v "$var" '%s' "$p1"; return 0; fi
     printf '%s  Passwords do not match, try again.%s\n' "$C_YELLOW" "$C_RESET"
+  done
+}
+
+# On/off checklist: ask_toggles "Title" VAR default "label" [VAR default "label"]...
+# Each VAR ends up yes/no. Preset values from the config are the starting state.
+ask_toggles() {
+  local title=$1 v i ans n all_preset=1 mark
+  shift
+  local -a vars=() labels=()
+  while (($#)); do
+    v=$1
+    vars+=("$v"); labels+=("$3")
+    if [[ -n ${!v+x} ]]; then normalize_yesno "$v"; else all_preset=0; printf -v "$v" '%s' "$2"; fi
+    shift 3
+  done
+  ((${#vars[@]})) || return 0
+  ((UNATTENDED || all_preset)) && return 0
+  while true; do
+    printf '\n%s%s%s\n' "$C_BOLD" "$title" "$C_RESET"
+    for i in "${!vars[@]}"; do
+      v=${vars[i]}
+      if [[ ${!v} == yes ]]; then mark="${C_GREEN}[x]${C_RESET}"; else mark='[ ]'; fi
+      printf '  %s%2d)%s %s %s\n' "$C_CYAN" $((i + 1)) "$C_RESET" "$mark" "${labels[i]}"
+    done
+    read -r -p "  Numbers to switch on/off (e.g. '2 5'), 'a' = all, 'n' = none, Enter = done: " ans || die 'Input closed.'
+    [[ -z $ans ]] && return 0
+    case "${ans,,}" in
+      a|all)  for v in "${vars[@]}"; do printf -v "$v" yes; done; continue ;;
+      n|none) for v in "${vars[@]}"; do printf -v "$v" no; done; continue ;;
+    esac
+    for n in ${ans//,/ }; do
+      if [[ $n =~ ^[0-9]+$ ]] && ((n >= 1 && n <= ${#vars[@]})); then
+        v=${vars[n - 1]}
+        if [[ ${!v} == yes ]]; then printf -v "$v" no; else printf -v "$v" yes; fi
+      else
+        printf '%s  Ignoring "%s" (pick 1-%d).%s\n' "$C_YELLOW" "$n" "${#vars[@]}" "$C_RESET"
+      fi
+    done
   done
 }
 
@@ -708,6 +748,7 @@ ask_questions() {
     force_value DESKTOP_APPS no 'no desktop selected'
     ask_choice GPU_DRIVER 'Graphics driver:' none \
       none   'None (recommended for servers)' \
+      auto   'Pick automatically from the detected hardware' \
       nvidia 'NVIDIA proprietary (e.g. for CUDA)' \
       amd    'AMD' \
       intel  'Intel'
@@ -759,6 +800,43 @@ ask_questions() {
     yay  'yay' \
     paru 'paru'
   ask_text EXTRA_PACKAGES 'Extra packages to install, separated by spaces (blank for none)' '' v_any
+
+  section 'Optional tweaks'
+  local -a t=()
+  if [[ $CPU_VENDOR == unknown ]]; then
+    force_value MICROCODE no 'CPU vendor not detected'
+  else
+    t+=(MICROCODE yes "CPU microcode updates ($CPU_VENDOR-ucode) - security and stability fixes")
+  fi
+  t+=(LINUX_FIRMWARE "$([[ $VIRT == none ]] && echo yes || echo no)" 'linux-firmware - drivers for Wi-Fi, GPUs, etc. (needed on real hardware)')
+  t+=(BASIC_TOOLS yes 'Everyday tools: vim, git, curl, wget, htop, rsync, man pages, zip/7z, bash-completion')
+  t+=(TIME_SYNC yes 'Keep the clock in sync over the network (systemd-timesyncd)')
+  t+=(TRIM yes 'Weekly SSD TRIM (fstrim.timer)'"$([[ $ENCRYPT == yes ]] && echo ', and allow TRIM through encryption' || true)")
+  t+=(PACMAN_TWEAKS yes 'pacman: colored output, 10 parallel downloads, progress-bar candy')
+  t+=(CACHE_CLEANUP yes 'Weekly package-cache cleanup, keeping the last 3 versions (paccache.timer)')
+  t+=(MIRROR_REFRESH yes 'Weekly mirror-list refresh with reflector (reflector.timer)')
+  t+=(QUIET_BOOT yes 'Quiet boot (hide kernel messages: loglevel=3 quiet)')
+  if [[ -d /var/lib/iwd ]] && compgen -G '/var/lib/iwd/*.psk' >/dev/null; then
+    t+=(COPY_WIFI yes 'Copy the Wi-Fi networks you joined on this live ISO to the new system')
+  else
+    force_value COPY_WIFI no 'no Wi-Fi networks saved on the live ISO'
+  fi
+  if [[ $VIRT != none ]]; then
+    t+=(VM_TOOLS yes "Guest tools for this virtual machine ($VIRT)")
+  else
+    force_value VM_TOOLS no 'not a virtual machine'
+  fi
+  if ((IS_LAPTOP)) && has_desktop; then
+    t+=(LAPTOP_POWER yes 'Laptop power profiles (power-profiles-daemon)')
+  else
+    force_value LAPTOP_POWER no 'only for laptops with a desktop'
+  fi
+  if is_uefi && [[ $BOOTLOADER == grub && $INSTALL_MODE == erase && $REMOVABLE == no ]]; then
+    t+=(UEFI_FALLBACK yes 'Also put GRUB in the UEFI fallback path (boots even if the firmware forgets its entry)')
+  else
+    force_value UEFI_FALLBACK no 'only for GRUB on a whole-disk UEFI install'
+  fi
+  ask_toggles 'Optional tweaks (all are safe to leave as they are):' "${t[@]}"
 
   if ((UNATTENDED)); then
     ask_choice AFTER_INSTALL 'After installing:' none none '' reboot '' poweroff ''
@@ -864,7 +942,8 @@ plan_layout() {
 #  Package selection
 # ---------------------------------------------------------------------------
 build_package_list() {
-  CORE_PKGS=(base "$KERNEL" linux-firmware sudo)
+  CORE_PKGS=(base "$KERNEL" sudo nano)
+  [[ $LINUX_FIRMWARE == yes ]] && CORE_PKGS+=(linux-firmware)
   OPT_PKGS=()
   local k
   local -a kernels=("$KERNEL")
@@ -872,8 +951,10 @@ build_package_list() {
   if [[ $KERNEL_HEADERS == yes ]] || contains nvidia-open-dkms "${GPU_PKGS[@]}"; then
     for k in "${kernels[@]}"; do CORE_PKGS+=("$k-headers"); done
   fi
-  [[ $CPU_VENDOR == intel ]] && CORE_PKGS+=(intel-ucode)
-  [[ $CPU_VENDOR == amd ]] && CORE_PKGS+=(amd-ucode)
+  if [[ $MICROCODE == yes ]]; then
+    [[ $CPU_VENDOR == intel ]] && CORE_PKGS+=(intel-ucode)
+    [[ $CPU_VENDOR == amd ]] && CORE_PKGS+=(amd-ucode)
+  fi
 
   # Filesystems and boot
   CORE_PKGS+=(e2fsprogs dosfstools)
@@ -892,9 +973,12 @@ build_package_list() {
   # Networking
   if [[ $NETWORK == networkmanager ]]; then CORE_PKGS+=(networkmanager); else CORE_PKGS+=(iwd); fi
 
-  # Everyday tools
-  OPT_PKGS+=(nano vim git curl wget rsync htop less which man-db man-pages texinfo bash-completion
-             pacman-contrib reflector unzip zip p7zip lsof usbutils pciutils smartmontools)
+  if [[ $BASIC_TOOLS == yes ]]; then
+    OPT_PKGS+=(vim git curl wget rsync htop less which man-db man-pages texinfo bash-completion
+               unzip zip p7zip lsof usbutils pciutils smartmontools)
+  fi
+  [[ $CACHE_CLEANUP == yes ]] && OPT_PKGS+=(pacman-contrib)
+  [[ $MIRROR_REFRESH == yes ]] && OPT_PKGS+=(reflector)
   case "$USER_SHELL" in
     zsh)  OPT_PKGS+=(zsh zsh-completions zsh-autosuggestions zsh-syntax-highlighting grml-zsh-config) ;;
     fish) OPT_PKGS+=(fish) ;;
@@ -910,7 +994,7 @@ build_package_list() {
   [[ $AUR_HELPER != none ]] && OPT_PKGS+=(base-devel git)
 
   # Virtual machine guest tools
-  case "$VIRT" in
+  [[ $VM_TOOLS == yes ]] && case "$VIRT" in
     kvm|qemu) OPT_PKGS+=(qemu-guest-agent); has_desktop && OPT_PKGS+=(spice-vdagent) ;;
     oracle)   if has_desktop; then OPT_PKGS+=(virtualbox-guest-utils); else OPT_PKGS+=(virtualbox-guest-utils-nox); fi ;;
     vmware)   OPT_PKGS+=(open-vm-tools); has_desktop && OPT_PKGS+=(gtkmm3) ;;
@@ -932,8 +1016,8 @@ build_package_list() {
     OPT_PKGS+=(xorg-server xorg-xwayland pipewire pipewire-alsa pipewire-pulse pipewire-jack wireplumber
                xdg-user-dirs xdg-utils noto-fonts noto-fonts-emoji ttf-dejavu ttf-liberation)
     [[ $NETWORK == networkmanager ]] && contains "$DESKTOP" xfce mate lxqt hyprland sway && OPT_PKGS+=(network-manager-applet)
-    ((IS_LAPTOP)) && OPT_PKGS+=(power-profiles-daemon)
   fi
+  [[ $LAPTOP_POWER == yes ]] && OPT_PKGS+=(power-profiles-daemon)
   if [[ $DESKTOP_APPS == yes ]]; then
     OPT_PKGS+=(firefox vlc gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav ffmpeg)
   fi
@@ -982,7 +1066,11 @@ validate_packages() {
 }
 
 collect_services() {
-  SERVICES=(systemd-timesyncd.service fstrim.timer paccache.timer reflector.timer)
+  SERVICES=()
+  [[ $TIME_SYNC == yes ]] && SERVICES+=(systemd-timesyncd.service)
+  [[ $TRIM == yes ]] && SERVICES+=(fstrim.timer)
+  [[ $CACHE_CLEANUP == yes ]] && SERVICES+=(paccache.timer)
+  [[ $MIRROR_REFRESH == yes ]] && SERVICES+=(reflector.timer)
   if [[ $NETWORK == networkmanager ]]; then
     SERVICES+=(NetworkManager.service)
   else
@@ -996,13 +1084,13 @@ collect_services() {
   [[ $SNAPPER == yes ]] && SERVICES+=(snapper-timeline.timer snapper-cleanup.timer)
   [[ $SNAPPER == yes && $BOOTLOADER == grub ]] && SERVICES+=(grub-btrfsd.service)
   [[ $BOOTLOADER == systemd-boot ]] && SERVICES+=(systemd-boot-update.service)
-  case "$VIRT" in
+  [[ $VM_TOOLS == yes ]] && case "$VIRT" in
     kvm|qemu) SERVICES+=(qemu-guest-agent.service) ;;
     oracle)   SERVICES+=(vboxservice.service) ;;
     vmware)   SERVICES+=(vmtoolsd.service) ;;
     microsoft) SERVICES+=(hv_kvp_daemon.service hv_vss_daemon.service) ;;
   esac
-  has_desktop && ((IS_LAPTOP)) && SERVICES+=(power-profiles-daemon.service)
+  [[ $LAPTOP_POWER == yes ]] && SERVICES+=(power-profiles-daemon.service)
   case "$DESKTOP" in
     kde|lxqt|hyprland|sway) SERVICES+=(sddm.service) ;;
     gnome)                  SERVICES+=(gdm.service) ;;
@@ -1014,6 +1102,15 @@ collect_services() {
 # ---------------------------------------------------------------------------
 #  Summary
 # ---------------------------------------------------------------------------
+enabled_tweaks() {
+  local v out=()
+  for v in MICROCODE LINUX_FIRMWARE BASIC_TOOLS TIME_SYNC TRIM PACMAN_TWEAKS CACHE_CLEANUP MIRROR_REFRESH \
+           QUIET_BOOT COPY_WIFI VM_TOOLS LAPTOP_POWER UEFI_FALLBACK; do
+    [[ ${!v-} == yes ]] && out+=("${v,,}")
+  done
+  echo "${out[*]:-none}"
+}
+
 show_summary() {
   local l
   MULTILIB_PREVIEW=$MULTILIB
@@ -1045,7 +1142,8 @@ show_summary() {
     'AUR helper' "$AUR_HELPER" \
     'Mirrors' "${MIRROR_COUNTRY:-worldwide}" \
     'Extra packages' "${EXTRA_PACKAGES:--}" \
-    'Kernel parameters' "${KERNEL_PARAMS:--}"
+    'Kernel parameters' "${KERNEL_PARAMS:--}" \
+    'Optional tweaks' "$(enabled_tweaks)"
   echo
   echo "  ${C_BOLD}Partition plan:${C_RESET}"
   for l in "${LAYOUT_DESC[@]}"; do echo "    $l"; done
@@ -1212,12 +1310,15 @@ format_and_mount() {
   fi
 
   ROOT_DEV=$ROOT_PART
+  local TRIM_LUKS_FLAGS=''
+  [[ $TRIM == yes ]] && TRIM_LUKS_FLAGS='--allow-discards --persistent'
   if [[ $ENCRYPT == yes ]]; then
     sub "Encrypting $ROOT_PART with LUKS2 (argon2id)..."
     printf '%s' "$LUKS_PASSWORD" | cryptsetup luksFormat --type luks2 --batch-mode --label ArchLUKS \
       --pbkdf argon2id --key-file=- "$ROOT_PART"
-    printf '%s' "$LUKS_PASSWORD" | cryptsetup open --allow-discards --persistent --key-file=- "$ROOT_PART" "$CRYPT_NAME"
+    printf '%s' "$LUKS_PASSWORD" | cryptsetup open ${TRIM_LUKS_FLAGS} --key-file=- "$ROOT_PART" "$CRYPT_NAME"
     ROOT_DEV=/dev/mapper/$CRYPT_NAME
+    [[ $TRIM == yes ]] && sub 'TRIM allowed through encryption (stored in the LUKS header)'
   fi
 
   sub "Root $ROOT_DEV -> $FILESYSTEM"
@@ -1351,15 +1452,18 @@ EndSection
 EOF
   fi
 
-  sub 'Tuning pacman (colors, parallel downloads)'
   local pc=$MNT/etc/pacman.conf
-  sed -i -E 's/^#Color/Color/; s/^#?ParallelDownloads.*/ParallelDownloads = 10/; s/^#VerbosePkgLists/VerbosePkgLists/' "$pc"
-  grep -q '^ILoveCandy' "$pc" || sed -i '/^Color/a ILoveCandy' "$pc"
+  if [[ $PACMAN_TWEAKS == yes ]]; then
+    sub 'Tuning pacman (colors, parallel downloads)'
+    sed -i -E 's/^#Color/Color/; s/^#?ParallelDownloads.*/ParallelDownloads = 10/; s/^#VerbosePkgLists/VerbosePkgLists/' "$pc"
+    grep -q '^ILoveCandy' "$pc" || sed -i '/^Color/a ILoveCandy' "$pc"
+  fi
   if [[ $MULTILIB == yes ]]; then
     sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' "$pc"
     sub 'multilib repository enabled'
   fi
 
+  [[ $MIRROR_REFRESH == yes ]] || return 0
   mkdir -p "$MNT/etc/xdg/reflector"
   {
     echo '# Used by reflector.timer to refresh the mirror list weekly'
@@ -1463,6 +1567,7 @@ EOF
   fi
 
   # Carry Wi-Fi networks you connected to in the live ISO over to the new system.
+  [[ $COPY_WIFI == yes ]] || return 0
   local f ssid pass n=0
   for f in /var/lib/iwd/*.psk; do
     ssid=$(basename "$f" .psk)
@@ -1630,7 +1735,7 @@ kernel_cmdline_root() {
     if grep -qE '^HOOKS=.*sd-encrypt' "$MNT/etc/mkinitcpio.conf"; then
       params="rd.luks.name=$luks_uuid=$CRYPT_NAME root=/dev/mapper/$CRYPT_NAME"
     else
-      params="cryptdevice=UUID=$luks_uuid:$CRYPT_NAME:allow-discards root=/dev/mapper/$CRYPT_NAME"
+      params="cryptdevice=UUID=$luks_uuid:$CRYPT_NAME$([[ $TRIM == yes ]] && echo ':allow-discards' || true) root=/dev/mapper/$CRYPT_NAME"
     fi
   else
     root_uuid=$(blkid -s UUID -o value "$ROOT_DEV")
@@ -1690,9 +1795,11 @@ EOF
 
 install_bootloader() {
   step "Installing the bootloader ($BOOTLOADER)"
-  local cmdline_root extra="loglevel=3 quiet"
+  local cmdline_root extra=''
   cmdline_root=$(kernel_cmdline_root)
+  [[ $QUIET_BOOT == yes ]] && extra='loglevel=3 quiet'
   [[ -n $KERNEL_PARAMS ]] && extra+=" $KERNEL_PARAMS"
+  extra=${extra# }
 
   if [[ $BOOTLOADER == grub ]]; then
     local g=$MNT/etc/default/grub
@@ -1708,7 +1815,7 @@ install_bootloader() {
       in_chroot grub-install --target=x86_64-efi --efi-directory=/boot --removable --no-nvram --recheck
     elif is_uefi; then
       in_chroot grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id="$BOOTLOADER_ID" --recheck
-      if [[ $INSTALL_MODE == erase ]]; then
+      if [[ $UEFI_FALLBACK == yes ]]; then
         # Fallback path, for firmware that forgets its boot entries.
         in_chroot grub-install --target=x86_64-efi --efi-directory=/boot --removable --recheck
       fi
