@@ -4,7 +4,7 @@ A guided, feature-rich Arch Linux installer written in plain bash (no archinstal
 Run it from the official Arch ISO:
 
 ```sh
-curl -LO https://raw.githubusercontent.com/GiovMaggi/simple-arch-installer/v2-rewrite/install.sh
+curl -LO https://raw.githubusercontent.com/GiovMaggi/simple-arch-installer/main/install.sh
 bash install.sh            # guided install
 bash install.sh --dry-run  # ask everything, show the plan, touch nothing
 bash install.sh --config my.conf [--unattended]
