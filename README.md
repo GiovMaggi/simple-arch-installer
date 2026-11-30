@@ -4,7 +4,7 @@ A guided, feature-rich Arch Linux installer written in plain bash (no archinstal
 Run it from the official Arch ISO:
 
 ```sh
-curl -LO https://raw.githubusercontent.com/GiovMaggi/simple-arch-installer/main/install.sh
+curl -LO https://raw.githubusercontent.com/GiovMaggi/simple-arch-installer/v2-rewrite/install.sh
 bash install.sh            # guided install
 bash install.sh --dry-run  # ask everything, show the plan, touch nothing
 bash install.sh --config my.conf [--unattended]
@@ -32,8 +32,11 @@ changed in a config file.
 
 With encryption (LUKS2): on UEFI the passphrase is asked once by GRUB (a key file in the
 encrypted initramfs unlocks root); on BIOS `/boot` stays unencrypted and the passphrase is
-asked at boot. Swap is then re-encrypted with a random key every boot (no hibernation);
-without encryption, swap is set up for hibernation.
+asked at boot. Swap is then re-encrypted with a random key every boot.
+
+Static IP: choose DHCP or a static address for the wired interface (`IP_MODE=static`,
+`STATIC_IFACE`, `STATIC_IP=192.168.1.50/24`, `STATIC_GATEWAY`, `STATIC_DNS`); works with
+NetworkManager and systemd-networkd.
 
 Other features: kernel choice, desktops (KDE, GNOME, Xfce, Cinnamon, MATE, LXQt, Hyprland,
 Sway), GPU auto-detect, SSH server with optional root login, key import from GitHub,

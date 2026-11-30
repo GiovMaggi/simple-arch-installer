@@ -26,7 +26,7 @@ readonly CONFIG_VARS=(
   HOST_NAME TIMEZONE LOCALE KEYMAP
   USER_NAME ROOT_SAME_PASSWORD USER_SHELL USER_SUDO
   DESKTOP DESKTOP_APPS GPU_DRIVER BLUETOOTH PRINTING FLATPAK
-  NETWORK SSH SSH_PORT SSH_ROOT_LOGIN SSH_PASSWORD_AUTH SSH_KEYS SSH_GITHUB_USER FIREWALL FAIL2BAN
+  NETWORK IP_MODE STATIC_IFACE STATIC_IP STATIC_GATEWAY STATIC_DNS SSH SSH_PORT SSH_ROOT_LOGIN SSH_PASSWORD_AUTH SSH_KEYS SSH_GITHUB_USER FIREWALL FAIL2BAN
   MULTILIB AUR_HELPER EXTRA_PACKAGES MIRROR_COUNTRY AFTER_INSTALL
   MICROCODE LINUX_FIRMWARE BASIC_TOOLS TIME_SYNC TRIM PACMAN_TWEAKS CACHE_CLEANUP MIRROR_REFRESH
   COPY_WIFI VM_TOOLS LAPTOP_POWER UEFI_FALLBACK QUIET_BOOT
@@ -264,6 +264,33 @@ v_bootloader_id() {
   echo "  Use 1-32 letters, digits, '.', '_' or '-'."; return 1
 }
 v_any() { return 0; }
+v_ipv4() {
+  local IFS=. o
+  local -a parts
+  if [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    read -r -a parts <<<"$1"
+    for o in "${parts[@]}"; do ((10#$o <= 255)) || { echo "  Not a valid IPv4 address."; return 1; }; done
+    return 0
+  fi
+  echo "  Not a valid IPv4 address (example: 192.168.1.1)."; return 1
+}
+v_ipv4_cidr() {
+  local addr prefix
+  if [[ $1 =~ ^([0-9.]+)/([0-9]+)$ ]]; then
+    addr=${BASH_REMATCH[1]} prefix=${BASH_REMATCH[2]}
+    if v_ipv4 "$addr" >/dev/null && ((10#$prefix >= 1 && 10#$prefix <= 32)); then return 0; fi
+  fi
+  echo "  Use address/prefix, for example 192.168.1.50/24."; return 1
+}
+v_dns_list() {
+  local d
+  [[ -n $1 ]] || { echo "  Give at least one DNS server."; return 1; }
+  for d in ${1//,/ }; do v_ipv4 "$d" >/dev/null || { echo "  '$d' is not a valid IPv4 DNS server."; return 1; }; done
+}
+v_iface() {
+  [[ $1 =~ ^[A-Za-z0-9._-]{1,15}$ ]] && return 0
+  echo "  Not a valid interface name (examples: enp3s0, eth0)."; return 1
+}
 
 # ---------------------------------------------------------------------------
 #  Prompt helpers. Each one skips the question when the variable is already
@@ -742,6 +769,31 @@ ask_questions() {
   ask_choice NETWORK 'Network manager:' "$def" \
     networkmanager 'NetworkManager (easy Wi-Fi, nmtui/nmcli, desktop applets)' \
     networkd       'systemd-networkd + iwd + resolved (lean, good for servers)'
+  ask_choice IP_MODE 'IP address for the wired connection:' dhcp \
+    dhcp   'Automatic (DHCP)' \
+    static 'Static IP address (fixed, good for servers)'
+  if [[ $IP_MODE == static ]]; then
+    local cur_dev='' cur_gw='' cur_ip='' wired
+    read -r cur_gw cur_dev < <(ip -4 route show default 2>/dev/null | awk '{for (i=1;i<NF;i++) {if ($i=="via") g=$(i+1); if ($i=="dev") d=$(i+1)}; print g, d; exit}') || true
+    [[ $cur_dev == wl* ]] && cur_dev=''
+    if [[ -z $cur_dev ]]; then
+      for wired in /sys/class/net/e*; do cur_dev=$(basename "$wired"); break; done
+    fi
+    [[ -n $cur_dev ]] && cur_ip=$(ip -4 -o addr show dev "$cur_dev" 2>/dev/null | awk '{print $4; exit}')
+    if [[ -n $cur_ip ]]; then printf '%s  (Defaults below are what this live system currently has on %s.)%s\n' "$C_DIM" "$cur_dev" "$C_RESET"; fi
+    ask_text STATIC_IFACE 'Wired network interface' "${cur_dev:-eth0}" v_iface
+    if [[ ! -e /sys/class/net/$STATIC_IFACE ]]; then
+      warn "Interface $STATIC_IFACE does not exist on this machine right now; make sure the name is right."
+    fi
+    ask_text STATIC_IP 'IP address with prefix (e.g. 192.168.1.50/24)' "$cur_ip" v_ipv4_cidr
+    ask_text STATIC_GATEWAY 'Gateway (router) address' "$cur_gw" v_ipv4
+    ask_text STATIC_DNS 'DNS servers (space separated)' '1.1.1.1 9.9.9.9' v_dns_list
+  else
+    force_value STATIC_IFACE '' 'IP_MODE is dhcp'
+    force_value STATIC_IP '' 'IP_MODE is dhcp'
+    force_value STATIC_GATEWAY '' 'IP_MODE is dhcp'
+    force_value STATIC_DNS '' 'IP_MODE is dhcp'
+  fi
   ask_yesno SSH 'Enable the SSH server?' yes
   if [[ $SSH == yes ]]; then
     ask_text SSH_PORT 'SSH port' 22 v_port
@@ -1147,7 +1199,7 @@ show_summary() {
     'Mode' "$([[ $INSTALL_MODE == erase ]] && echo "${C_RED}${C_BOLD}ERASE ENTIRE DISK${C_RESET}" || echo 'Install into free space (keep existing data)')" \
     'Boot mode' "${BOOT_MODE^^}" \
     'Filesystem' "$FILESYSTEM$([[ $ENCRYPT == yes ]] && echo ' on LUKS2 encryption')$([[ $SNAPPER == yes ]] && echo ', snapper snapshots')" \
-    'Swap' "${SWAP_SIZE} GiB partition$([[ $ENCRYPT == yes ]] && echo ' (encrypted, random key each boot)' || echo ' (hibernation-ready)')" \
+    'Swap' "${SWAP_SIZE} GiB partition$([[ $ENCRYPT == yes ]] && echo ' (encrypted, random key each boot)' || true)" \
     'Kernel' "$KERNEL$([[ $LTS_FALLBACK == yes ]] && echo ' + linux-lts')$([[ $KERNEL_HEADERS == yes ]] && echo ' (with headers)')" \
     'Bootloader' "$BOOTLOADER$([[ $OS_PROBER == yes ]] && echo ' + detect other OSes')$([[ $REMOVABLE == yes ]] && echo ' (portable: fallback path, no NVRAM entry)')" \
     'Hostname' "$HOST_NAME" \
@@ -1156,7 +1208,7 @@ show_summary() {
     'Root password' "$([[ $ROOT_SAME_PASSWORD == yes ]] && echo 'same as user' || echo 'separate')" \
     'Desktop' "$DESKTOP$([[ $DESKTOP_APPS == yes ]] && echo ' + common apps')" \
     'Graphics' "${GPU_DRIVER}${GPU_PKGS[*]:+ (${GPU_PKGS[*]})}" \
-    'Network' "$NETWORK" \
+    'Network' "$NETWORK, $([[ $IP_MODE == static ]] && echo "static $STATIC_IP via $STATIC_GATEWAY on $STATIC_IFACE (DNS: $STATIC_DNS)" || echo DHCP)" \
     'SSH server' "$([[ $SSH == yes ]] && echo "on, port $SSH_PORT, root login: $SSH_ROOT_LOGIN, password auth: $SSH_PASSWORD_AUTH" || echo off)" \
     'SSH keys' "$([[ -n $SSH_KEYS ]] && echo -n 'pasted key ')$([[ -n $SSH_GITHUB_USER ]] && echo -n "github:$SSH_GITHUB_USER")" \
     'Firewall / fail2ban' "$FIREWALL / $FAIL2BAN" \
@@ -1624,7 +1676,51 @@ EOF
     fi
   done
   ((n > 0)) && sub "Copied $n Wi-Fi network(s) from the live ISO"
+  configure_static_ip
   return 0
+}
+
+configure_static_ip() {
+  [[ $IP_MODE == static ]] || return 0
+  local d dns_nm='' dns_nd=''
+  for d in ${STATIC_DNS//,/ }; do dns_nm+="$d;"; dns_nd+="DNS=$d"$'\n'; done
+  if [[ $NETWORK == networkd ]]; then
+    # 10- sorts before the generic 20-wired.network, so this file wins for that interface.
+    cat > "$MNT/etc/systemd/network/10-static-$STATIC_IFACE.network" <<EOF
+[Match]
+Name=$STATIC_IFACE
+
+[Link]
+RequiredForOnline=routable
+
+[Network]
+Address=$STATIC_IP
+Gateway=$STATIC_GATEWAY
+${dns_nd}IPv6AcceptRA=yes
+EOF
+  else
+    mkdir -p "$MNT/etc/NetworkManager/system-connections"
+    local f=$MNT/etc/NetworkManager/system-connections/static-$STATIC_IFACE.nmconnection
+    cat > "$f" <<EOF
+[connection]
+id=static-$STATIC_IFACE
+type=ethernet
+interface-name=$STATIC_IFACE
+autoconnect=true
+autoconnect-priority=100
+
+[ipv4]
+method=manual
+address1=$STATIC_IP,$STATIC_GATEWAY
+dns=$dns_nm
+ignore-auto-dns=true
+
+[ipv6]
+method=auto
+EOF
+    chmod 600 "$f"
+  fi
+  sub "Static IP $STATIC_IP on $STATIC_IFACE (gateway $STATIC_GATEWAY, DNS $STATIC_DNS)"
 }
 
 fetch_github_keys() {
@@ -1902,7 +1998,7 @@ final_report() {
   has_desktop && echo "  Desktop:        $DESKTOP starts at boot"
   [[ $ENCRYPT == yes ]] && echo '  Encryption:     enter your disk passphrase at boot'
   if [[ $SSH == yes ]]; then
-    echo "  SSH:            ssh $([[ $SSH_PORT != 22 ]] && echo "-p $SSH_PORT ")$USER_NAME@$HOST_NAME   (or use the IP address)"
+    echo "  SSH:            ssh $([[ $SSH_PORT != 22 ]] && echo "-p $SSH_PORT ")$USER_NAME@$HOST_NAME   $([[ $IP_MODE == static ]] && echo "  or  ssh $([[ $SSH_PORT != 22 ]] && echo "-p $SSH_PORT ")$USER_NAME@${STATIC_IP%/*}" || echo '  (or use the IP address)')"
     [[ $SSH_ROOT_LOGIN == yes ]] && echo "                  ssh $([[ $SSH_PORT != 22 ]] && echo "-p $SSH_PORT ")root@$HOST_NAME   (root login allowed)"
     [[ $SSH_ROOT_LOGIN == keys ]] && echo '                  root may log in with an SSH key'
     if [[ -n ${HOST_KEYS-} ]]; then
